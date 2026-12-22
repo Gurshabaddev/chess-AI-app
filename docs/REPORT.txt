@@ -1,0 +1,189 @@
+REAL AI Chess
+Implementation and evaluation report
+
+Summary
+
+This standalone Windows web app combines a local Stockfish process with
+per-account statistics. It aims to make winning very difficult. A win cannot
+be mathematically guaranteed for either side. There is no measured evidence
+from the pilot that adaptation improves the engine's win rate.
+
+The previous Pygame project informed the controls, player rows, SAN list and
+review workflow. This repository contains a new FastAPI and React app with
+its own accounts and database. There are no trading modules or remote APIs.
+
+What works
+
+The server generates legal moves, rejects invalid or stale commands, handles
+timed and untimed games, persists every move, adjudicates standard outcomes
+and resumes on restart. The interface supports drag and click, promotion,
+history, pre-moves, optional takebacks, FEN, PGN, clocks and game review.
+Users have independent histories and resettable learning profiles. Audit
+events record logins, starts, completions and resets. The default database
+is SQLite. Alembic also migrates PostgreSQL.
+
+Learning and selection
+
+Stockfish runs with rating limiting off and skill 20. The defaults are three
+principal variations, up to four threads, 128 MiB hash and 1.5 seconds per
+turn with a lower budget on short clocks. Local Polyglot and Syzygy files
+are optional. One concurrent search is permitted per game. A failed search
+gets one retry with a replacement process.
+
+The account's versioned statistics are copied at game start. During a game,
+successive searches allow provisional estimates of human errors. After the
+game, Stockfish evaluates every position again with 0.12 seconds per board.
+The app records the result immediately. The later review writes move losses,
+classification and final profile statistics. Only a completed review trains
+the persistent move model.
+
+Profile version profile-1 uses the following measurements.
+
+- Results and frequencies for opening prefixes of 1, 2, 4, 6 and 8 plies
+  from the standard start, keyed by player color. Pawn formations and
+  endgame types also track points and games.
+- Captures, recaptures, forcing and quiet moves, castling, king moves,
+  time spent, starting clock fraction used, and move counts.
+- Tactical warning tags for forks, pins, skewers, exposed back ranks,
+  undefended attacked pieces and possible checks. Several may apply.
+- Error and blunder rates by phase, legal move count and clock pressure.
+  Time trouble means less than the smaller of 30 seconds or 15 percent of
+  starting time. Complex positions have 35 or more legal moves.
+- A local Elo-like update starts at 1500, uses K=32 and assumes a fixed
+  opponent of 3000. Confidence is games divided by games plus 30.
+
+The selector ignores alternatives over 10 centipawns below the best, keeps
+the best forced-mate score and avoids changing a positive evaluation to
+zero or worse. It filters claimable draws when ahead. A context with n
+observations adds (errors - 0.15*n)/(n + 6). A matching result group adds
+(0.5*n - player points)/(n + 4). Each centipawn below the best subtracts
+0.006. An optional book match adds 0.03. These are ranking weights, not
+probabilities. They favor familiar weaknesses, including complex positions
+under time pressure. The engine never subtracts time from a player's clock.
+Without evidence or a book, the highest-scoring line wins ties by order.
+
+An error costs at least 75 centipawns. A blunder costs at least 150.
+A position falling from +250 or more to below +75 for the mover is labeled
+a missed win in preference to those labels. The estimate of move accuracy
+is 100 times exp(-loss/140), averaged over the user's moves. A forced mate
+uses a score near 10000. Scores on the graph are compressed and favor
+White above center. No accuracy is invented for an empty move set.
+
+Measured comparison
+
+Each pair starts at the standard position with a matched player color,
+simulated weakness and random seed. Both arms use unhandicapped Stockfish
+19, one thread, 32 MiB hash, 6000 nodes and MultiPV 3. The hash is cleared
+between games. Baseline takes line one. Adaptive uses the same candidates
+and a synthetic prior of 22 errors in 30 observations of one context. The
+four contexts are complex positions, forks, back rank and hanging pieces.
+The simulated opponent selects the last returned line on an error trial
+and the top line otherwise. These are synthetic games, not user data.
+Claimable draws are counted as draws. The cap is 240 plies. Unfinished
+games are reported separately and included in the win-rate denominator.
+
+Occasional errors, 24 matched pairs, 24% error probability on the targeted
+context and 3% elsewhere. See benchmark.json for all 48 move sequences.
+
+                 Wins   Draws   Losses   Unfinished   Wins / starts
+Adaptive           13       8        2            1          54.2%
+Plain              15       6        0            3          62.5%
+
+Frequent errors, 16 matched pairs, 85% on the targeted context and 22%
+elsewhere. See benchmark-frequent.json for all 32 move sequences.
+
+                 Wins   Draws   Losses   Unfinished   Wins / starts
+Adaptive           16       0        0            0         100.0%
+Plain              16       0        0            0         100.0%
+
+The selector changed 113 choices in the occasional-error run and 46 in
+the frequent-error run. The harder pilot had two fewer adaptive wins.
+This sample cannot establish any advantage. It compares move selection
+at equal budgets, with synthetic priors and no clocks. It does not measure
+long-term learning against humans or compare full-time game settings.
+
+Reproduce from the root after setup. Each command replaces its own JSON.
+
+.venv\Scripts\python -m engine.benchmark --pairs 24 --nodes 6000 --cap 240
+.venv\Scripts\python -m engine.benchmark --pairs 16 --nodes 6000 --cap 240 --frequent
+
+Verification
+
+Windows x64, Python 3.12.10, Node 24.24.0 and npm 11.6.2.
+SQLite 3.49.1 with Alembic migration applied, 41 passed.
+PostgreSQL 19.0 with isolated Alembic schemas, 41 passed.
+Each test run emitted one Starlette deprecation warning about the HTTPX
+test transport. No tests were skipped. Ruff passed. TypeScript checking
+and the Vite production build passed.
+
+The tests include perft up to 197281 nodes from the initial position,
+Kiwipete, castling restrictions, en passant and pins, all four promotions,
+mate, stalemate, threefold and fivefold, 50 and 75 moves, insufficient
+material, agreement, flags, increments, takebacks, pre-move validation,
+reconnection, restart, authentication, ownership, profile updates and
+reset, an actual engine termination and restart, and process reuse.
+Browser checks included a local test account, e4 by click, Nf3 by drag,
+Stockfish replies, refresh, resignation, review and profile statistics.
+
+Direct software versions and license notices
+
+Stockfish 19                   GPL-3.0
+python-chess 1.999             GPL-3.0-or-later
+chess 1.11.2                   GPL-3.0-or-later
+FastAPI 0.168.4                MIT
+Uvicorn 0.58.0                 BSD-3-Clause
+websockets 17.4                BSD-3-Clause
+SQLAlchemy 2.1.10              MIT
+Alembic 1.20.1                 MIT
+psycopg 3.3.10                 LGPL-3.0-only
+argon2-cffi 25.1.0             MIT
+Pydantic 2.14.4                MIT
+React and React DOM 19.3.1     MIT
+lucide-react 0.555.0           ISC with Feather MIT portions
+TypeScript 5.9.3               Apache-2.0
+Vite 7.3.8                     MIT
+pytest 9.2.0                   MIT
+HTTPX 0.29.0                   BSD-3-Clause
+Ruff 0.17.8                    MIT
+
+The setup script fetches the unmodified official Stockfish package.
+Stockfish runs separately over UCI. Its executable is excluded from Git.
+If redistributing the binary, include the GPL v3 license and provide access
+to the exact corresponding source in a GPL-compliant manner, including
+changes and required build materials. Preserve upstream notices. The
+Python backend also imports GPL-licensed python-chess. Account for its
+copyleft and corresponding-source obligations when distributing the app.
+See the included third-party license text and the upstream projects.
+
+https://github.com/official-stockfish/Stockfish/releases/tag/sf_19
+https://github.com/official-stockfish/Stockfish/tree/sf_19
+https://github.com/official-stockfish/Stockfish#terms-of-use
+https://github.com/niklasf/python-chess#license
+
+Limitations
+
+- No guaranteed result or calibrated human win probability. Limited search,
+  MultiPV, hardware and time may change the ranking, even within the margin.
+- Tactical tags are geometric proxies. The model can mistake correlations
+  for weaknesses. Openings use sequences, so transpositions can split data.
+  The confidence measure tracks volume alone. A fixed opponent makes
+  ratings particularly insensitive to losses by lower-rated players.
+- Imported positions and takeback games count. History before an imported
+  FEN is unavailable. The rules library handles material-based draws but
+  does not prove all possible locked dead positions. Timeouts use its
+  insufficient-material test.
+- The draw-offer policy accepts an estimated human edge of at least 150 cp.
+  A pre-move is a best-effort, single local queue. The preview assumes a
+  pass, skips checks and cannot predict every future capture.
+- Review and move searches share a bounded pool. Engine startup, CPU load,
+  browser delivery and job queues can affect short clocks. A server outage
+  counts as elapsed time. System clock changes affect saved timestamps.
+- Local, single-process deployment only. No distributed rate limiter, cloud
+  backup, password recovery, or public hosting configuration. Profile reset
+  retains saved games, snapshots and audit data. Session cookies are for
+  local HTTP by default. The database itself is not encrypted by the app.
+- Book and Syzygy integration require user-supplied local files. No such
+  files were available for a live probe. The UI identifies the bundled
+  setup's Stockfish version. Changing the executable does not relabel it.
+- The mobile check used a narrow browser viewport. Physical touch devices
+  and every browser/OS combination were not tested.
