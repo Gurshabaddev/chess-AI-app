@@ -37,18 +37,47 @@ def test_engine_crash_recovery():
     assert all(e.returncode.done() for e in called)
 
 
-def test_near_ties_only():
+def test_exact_ties_only_and_legacy_behavior():
     b = chess.Board()
     lines = [{"uci": "e2e4", "score": 35}, {"uci": "d2d4", "score": 30}]
     p = empty()
     assert choose(b, lines, p)["uci"] == "e2e4"
     p["results"]["black · 1. d4"] = {"n": 12, "points": 0}
-    assert choose(b, lines, p)["uci"] == "d2d4"
-    for best, second in [(35, 24), (9998, 9997), (4, 0)]:
+    assert choose(b, lines, p, model="profile-1")["uci"] == "d2d4"
+    assert choose(b, lines, p, model="profile-2")["uci"] == "d2d4"
+    lines[1]["score"] = 35
+    pick = choose(b, lines, p)
+    assert pick["uci"] == "d2d4" and pick["reason"]["n"] == 12 and pick["gap"] == 0
+    for best, second in [(35, 34), (35, 24), (9998, 9998), (9998, 9997), (4, 0)]:
         lines[0]["score"] = best
         lines[1]["score"] = second
         assert choose(b, lines, p)["uci"] == "e2e4"
     assert b.fen() == chess.STARTING_FEN
+
+
+def test_sparse_or_shared_signal_cannot_break_ties():
+    b = chess.Board()
+    lines = [dict(uci="e2e4", score=0), dict(uci="d2d4", score=0)]
+    p = empty()
+    p["results"]["black · 1. d4"] = {"n": 2, "points": 0}
+    p["contexts"]["opening"] = dict(n=30, errors=29)
+    assert choose(b, lines, p)["uci"] == "e2e4"
+    p["results"]["black · 1. d4"]["n"] = 10
+    p["results"]["black · 1. e4"] = {"n": 10, "points": 0}
+    assert choose(b, lines, p)["uci"] == "e2e4"
+
+
+def test_pattern_requires_six_observations():
+    from engine.profile import signals
+
+    b = chess.Board("4r1k1/8/8/8/8/8/4B3/4K3 w - - 0 1")
+    p = empty()
+    p["contexts"]["pin"] = dict(n=5, errors=5)
+    assert not signals(b, p, False)
+    p["contexts"]["pin"]["n"] = 6
+    assert signals(b, p, False)["pin"]["errors"] == 5
+    p["contexts"]["pin"]["errors"] = 1
+    assert not signals(b, p, False)
 
 
 def test_learning():

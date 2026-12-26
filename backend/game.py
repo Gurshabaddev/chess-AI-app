@@ -195,6 +195,15 @@ def action(db, g, cmd, now):
     if cmd.revision != g.revision:
         reject("Position changed. Refresh the board.")
     if g.result != "*":
+        if (
+            cmd.action == "tips"
+            and g.review == "complete"
+            and g.moves
+            and not (g.moves[0].insight or {}).get("pv")
+        ):
+            g.review = "pending"
+            g.revision += 1
+            return
         if cmd.action == "retry" and g.review == "failed":
             g.review = "pending"
             g.error = ""
@@ -239,7 +248,7 @@ def action(db, g, cmd, now):
         reject("Action unavailable.")
 
 
-def export(g, name):
+def export(g, name, annotated=False):
     b = position(g)
     pgn = chess.pgn.Game.from_board(b)
     pgn.headers.update(
@@ -251,7 +260,47 @@ def export(g, name):
         Date=datetime.fromtimestamp(g.started, UTC).strftime("%Y.%m.%d"),
         TimeControl=f"{g.base}+{g.inc}" if g.base else "-",
     )
+    if annotated and g.review == "complete":
+        node = pgn
+        for m in g.moves:
+            parent = node
+            node = parent.variation(0)
+            tip = m.insight or {}
+            if m.label:
+                node.comment = f"{m.label}. {m.loss} cp lost."
+            if tip.get("pv") and tip["pv"][0] != m.uci and (m.loss or 0) >= 35:
+                parent.add_line(
+                    [chess.Move.from_uci(u) for u in tip["pv"]],
+                    starting_comment="Stockfish",
+                )
     return str(pgn)
+
+
+def practice(g, number):
+    """A read-only exercise from a completed game. No play clock or writes."""
+    if g.result == "*" or g.review != "complete" or not 1 <= number <= len(g.moves):
+        reject("Select a move from a completed review.")
+    move = g.moves[number - 1]
+    pv = (move.insight or {}).get("pv")
+    board = chess.Board(g.moves[number - 2].fen if number > 1 else g.initial)
+    if not pv or side(board.turn) != g.color or move.uci == pv[0]:
+        reject("No alternate move to practice here.")
+    legal_moves = [m.uci() for m in board.legal_moves]
+
+    def frame():
+        return dict(
+            fen=board.fen(),
+            check=chess.square_name(board.king(board.turn))
+            if board.is_check()
+            else None,
+        )
+
+    frames = [frame()]
+    for uci in pv:
+        san = board.san(board.parse_uci(uci))
+        board.push_uci(uci)
+        frames.append(dict(**frame(), san=san, uci=uci))
+    return dict(number=number, frames=frames, legal=legal_moves)
 
 
 def summary(g):
@@ -283,11 +332,17 @@ def state(g, now):
         premoves = [m.uci() for m in preview.legal_moves]
     moves = []
     losses = []
-    review = g.review == "complete"
+    review = not playing and g.review == "complete"
     for m in g.moves:
         item = dict(uci=m.uci, san=m.san, fen=m.fen, white=m.white, black=m.black)
         if review:
-            item.update(cp=m.cp, loss=m.loss, label=m.label)
+            item.update(
+                cp=m.cp,
+                loss=m.loss,
+                label=m.label,
+                insight=m.insight,
+                seconds=round(m.seconds, 2),
+            )
             if (
                 m.loss is not None
                 and ("black" if " w " in m.fen else "white") == g.color

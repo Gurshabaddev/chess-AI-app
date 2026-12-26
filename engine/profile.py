@@ -6,8 +6,7 @@ from copy import deepcopy
 
 import chess
 
-MODEL = "profile-1"
-MARGIN = 10
+MODEL = "profile-3"
 VALUE = [0, 1, 3, 3, 5, 9, 100]
 TACTICS = ("fork", "pin", "skewer", "back rank", "hanging piece", "overlooked check")
 
@@ -163,6 +162,7 @@ def learn(profile, game, final=False):
     data = deepcopy(profile)
     player = game.color == "white"
     board = chess.Board(game.initial)
+    legacy = getattr(game, "model", MODEL) == "profile-1"
     seen = set()
     habits = Counter(data["habits"])
     for ply in game.moves:
@@ -189,7 +189,9 @@ def learn(profile, game, final=False):
             board.push(m)
             habits[structure(board, player)] += 1
             if ply.loss is not None:
-                if ply.loss >= 75:
+                # Only use information available before the choice. Adding
+                # post-move tags on errors alone biases the rate toward 100%.
+                if legacy and ply.loss >= 75:
                     keys.update(threats(board, player))
                     if any(board.gives_check(reply) for reply in board.legal_moves):
                         keys.add("overlooked check")
@@ -205,7 +207,8 @@ def learn(profile, game, final=False):
             data["seconds"] += round(ply.seconds, 3)
         else:
             board.push(m)
-        seen.update(situations(board, player))
+        if final:
+            seen.update(situations(board, player))
     data["habits"] = dict(habits)
     if final:
         value = (
@@ -235,14 +238,14 @@ def risk(board, data, pressure):
     return points, evidence
 
 
-def choose(board, lines, profile, pressure=False, book=()):
+def legacy_choice(board, lines, profile, pressure=False, book=()):
     """lines use engine-relative centipawns. Keep original order for ties."""
     best = max(line["score"] for line in lines)
     candidates = []
     for line in lines:
         cp = line["score"]
         if (
-            best - cp > MARGIN
+            best - cp > 10
             or (abs(best) >= 9000 and cp != best)
             or (best > 0 and cp <= 0)
         ):
@@ -266,6 +269,84 @@ def choose(board, lines, profile, pressure=False, book=()):
         if candidates
         else dict(max(lines, key=lambda x: x["score"]), weight=0, evidence=[])
     )
+
+
+def signals(board, profile, pressure):
+    """Return smoothed risk increases over this player's own average."""
+    rows = profile["contexts"]
+    phases = [rows[k] for k in ("opening", "middlegame", "endgame") if k in rows]
+    base = (sum(r["errors"] for r in phases) + 3) / (sum(r["n"] for r in phases) + 20)
+    found = {}
+    if rows:
+        for key in contexts(board, pressure):
+            row = rows.get(key)
+            if not row or row["n"] < 6 or row["errors"] < 2:
+                continue
+            lift = (row["errors"] - base * row["n"]) / (row["n"] + 8)
+            if lift > 0:
+                found[key] = dict(lift=lift, n=row["n"], errors=row["errors"])
+    if profile["results"]:
+        score = (profile["wins"] + 0.5 * profile["draws"] + 2) / (profile["games"] + 4)
+        for key in situations(board, board.turn):
+            row = profile["results"].get(key)
+            if not row or row["n"] < 3:
+                continue
+            lift = (score * row["n"] - row["points"]) / (row["n"] + 4)
+            if lift > 0:
+                found[key] = dict(lift=lift, n=row["n"], points=row["points"])
+    return found
+
+
+def choose(board, lines, profile, pressure=False, book=(), model=MODEL):
+    """Use a single distinguishing factor. Equal weights favor Stockfish."""
+    if model == "profile-1":
+        return legacy_choice(board, lines, profile, pressure, book)
+    ranked = sorted(lines, key=lambda line: line["score"], reverse=True)
+    top = ranked[0]
+    selected = dict(top, weight=0, evidence=[])
+    if len(ranked) == 1 or abs(top["score"]) >= 9000:
+        return selected
+    # The nonzero margin is retained only for reproducing the pilot.
+    margin = 5 if model == "profile-2" else 0
+    if top["score"] - ranked[1]["score"] > margin:
+        return selected
+    if not book and not profile["contexts"] and not profile["results"]:
+        return selected
+    risks = []
+    for line in ranked:
+        gap = top["score"] - line["score"]
+        if gap > margin or abs(line["score"]) >= 9000:
+            continue
+        if gap and top["score"] >= 0 and line["score"] <= 0:
+            continue
+        move = chess.Move.from_uci(line["uci"])
+        board.push(move)
+        try:
+            if line is not top and (board.is_game_over() or board.can_claim_draw()):
+                continue
+            risks.append((line, gap, move in book, signals(board, profile, pressure)))
+        finally:
+            board.pop()
+    if not risks:
+        return selected
+    _, _, top_book, reference = risks[0]
+    for line, gap, in_book, risk in risks[1:]:
+        # A factor present in both positions cannot justify switching.
+        extra = {k: v for k, v in risk.items() if k not in reference}
+        removed = max(
+            (v["lift"] for k, v in reference.items() if k not in risk), default=0
+        )
+        key = max(extra, key=lambda k: extra[k]["lift"], default=None)
+        gain = (extra[key]["lift"] if key else 0) - removed
+        weight = round(gain - 0.08 - 0.02 * gap, 5)
+        reason = dict(key=key, **extra[key]) if key else None
+        if weight <= 0 and in_book and not top_book and gap == 0 and gain >= 0:
+            weight, reason = 0.001, dict(key="book")
+        if weight > selected["weight"] and reason:
+            selected = dict(
+                line, weight=weight, evidence=[reason["key"]], reason=reason, gap=gap
+            )
+    return selected
 
 
 def accuracy(losses):

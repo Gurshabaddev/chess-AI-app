@@ -92,6 +92,7 @@ class Ply(Base):
     cp = Column(Integer)
     loss = Column(Integer)
     label = Column(String)
+    insight = Column(JSON)
 
 
 class Event(Base):

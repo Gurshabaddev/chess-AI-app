@@ -16,9 +16,27 @@ export type Move = {
   cp?: number;
   label?: string;
   loss?: number;
+  seconds?: number;
+  insight?: {
+    best: string;
+    pv: string[];
+    line: string;
+    depth: number | null;
+    decision?: {
+      gap: number;
+      top: string;
+      signal: { key: string; n?: number; errors?: number; points?: number };
+    };
+  } | null;
+};
+export type Exercise = {
+  number: number;
+  legal: string[];
+  frames: { fen: string; check: string | null; san?: string; uci?: string }[];
 };
 export type Summary = {
   id: number;
+  practice?: number;
   started: number;
   color: Color;
   base: number;
@@ -86,6 +104,31 @@ export async function api<T>(url: string, body?: unknown): Promise<T> {
   return data;
 }
 export const other = (color: Color) => (color === "white" ? "black" : "white");
+export function yours(move: Move, color: Color) {
+  return move.fen.includes(color === "white" ? " b " : " w ");
+}
+export function practiceMoves(g: Game) {
+  return g.moves
+    .flatMap((m, i) =>
+      yours(m, g.color) &&
+      m.insight &&
+      m.insight.pv[0] !== m.uci &&
+      (m.loss ?? 0) >= 35
+        ? [i + 1]
+        : [],
+    )
+    .sort((a, b) => (g.moves[b - 1].loss ?? 0) - (g.moves[a - 1].loss ?? 0));
+}
+export function moveName(g: Game, n: number) {
+  const parts = g.initial.split(" ");
+  const offset = n - 1 + (parts[1] === "b" ? 1 : 0);
+  return (
+    Number(parts[5]) +
+    Math.floor(offset / 2) +
+    (offset % 2 ? "... " : ". ") +
+    g.moves[n - 1].san
+  );
+}
 export function outcome(g: Summary) {
   if (g.result === "*") return "In progress";
   if (g.result === "1/2-1/2") return "Draw";

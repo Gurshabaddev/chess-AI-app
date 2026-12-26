@@ -5,8 +5,9 @@ Summary
 
 This standalone Windows web app combines a local Stockfish process with
 per-account statistics. It aims to make winning very difficult. A win cannot
-be mathematically guaranteed for either side. There is no measured evidence
-from the pilot that adaptation improves the engine's win rate.
+be mathematically guaranteed for either side. On fresh simulated opponents,
+the current version won 35 of 48 games against 32 of 48 for the baseline.
+This result cannot establish an advantage against human opponents.
 
 The previous Pygame project informed the controls, player rows, SAN list and
 review workflow. This repository contains a new FastAPI and React app with
@@ -21,6 +22,14 @@ history, pre-moves, optional takebacks, FEN, PGN, clocks and game review.
 Users have independent histories and resettable learning profiles. Audit
 events record logins, starts, completions and resets. The default database
 is SQLite. Alembic also migrates PostgreSQL.
+
+Players can start as guests, save the same profile under a password,
+switch between light and dark modes, and filter saved games by color,
+result and practice availability. New reviews store up to five half-moves
+of the principal variation, depth, time spent and any adaptive decision.
+Players can retry their moves with an optional hint, reveal the line,
+step through the continuation or export an annotated PGN. Suggestions
+can be added to older reviews without retraining or changing the score.
 
 Learning and selection
 
@@ -37,7 +46,7 @@ The app records the result immediately. The later review writes move losses,
 classification and final profile statistics. Only a completed review trains
 the persistent move model.
 
-Profile version profile-1 uses the following measurements.
+The current selector, profile-3, uses the following measurements.
 
 - Results and frequencies for opening prefixes of 1, 2, 4, 6 and 8 plies
   from the standard start, keyed by player color. Pawn formations and
@@ -52,16 +61,32 @@ Profile version profile-1 uses the following measurements.
 - A local Elo-like update starts at 1500, uses K=32 and assumes a fixed
   opponent of 3000. Confidence is games divided by games plus 30.
 
-The selector ignores alternatives over 10 centipawns below the best, keeps
-the best forced-mate score and avoids changing a positive evaluation to
-zero or worse. It filters claimable draws when ahead. A context with n
-observations adds (errors - 0.15*n)/(n + 6). A matching result group adds
-(0.5*n - player points)/(n + 4). Each centipawn below the best subtracts
-0.006. An optional book match adds 0.03. These are ranking weights, not
-probabilities. They favor familiar weaknesses, including complex positions
-under time pressure. The engine never subtracts time from a player's clock.
-Without evidence or a book, the highest-scoring line wins ties by order.
+The current selector keeps the top line on forced mates. It considers
+only alternatives with the same reported score as the top line and
+skips terminal or claimable-draw alternatives. A game already in progress
+keeps its original selector. The profile revision counts account updates
+separately from this model version.
 
+For errors, the reference rate is (total errors + 3)/(scored moves + 20).
+Position tags require at least six observations and two errors. The
+weight is (errors - reference rate * n)/(n + 8). New observations use
+tags from before the player's move so a mistake alone cannot add a tag.
+The historical "overlooked check" key measures responding to a check.
+This is an imperfect proxy for a missed threat. Older aggregate counts
+are preserved on upgrade and may include tags added after errors.
+
+For results, the reference score is (wins + half draws + 2)/(games + 4).
+An opening, structure or ending needs three games. The weight is
+(reference score * n - points)/(n + 4). Positive weights that differ
+between candidates count. The strongest added factor must outweigh the
+strongest removed factor by more than 0.08. A matching local book move
+can break a tie with no negative change in this comparison. Otherwise
+the engine keeps its first choice. These weights are heuristic. The
+engine never subtracts time from a player's clock.
+
+The review's first choice earns Best with zero loss. This avoids charging
+for disagreement between successive short searches. Other moves losing
+at least 35 centipawns enter the practice queue for the human side.
 An error costs at least 75 centipawns. A blunder costs at least 150.
 A position falling from +250 or more to below +75 for the mover is labeled
 a missed win in preference to those labels. The estimate of move accuracy
@@ -82,8 +107,36 @@ and the top line otherwise. These are synthetic games, not user data.
 Claimable draws are counted as draws. The cap is 240 plies. Unfinished
 games are reported separately and included in the win-rate denominator.
 
-Occasional errors, 24 matched pairs, 24% error probability on the targeted
-context and 3% elsewhere. See benchmark.json for all 48 move sequences.
+Occasional errors use a 24% error probability in the targeted context
+and 3% elsewhere. Frequent errors use 85% and 22% respectively.
+
+Current selector, profile-3. The exact-score rule was chosen after the
+earlier pilots. The new occasional-error set uses seeds 24 through 71.
+See benchmark-v3.json for all 96 move sequences.
+
+                 Wins   Draws   Losses   Unfinished   Wins / starts
+Adaptive           35      10        0            3          72.9%
+Plain              32      10        2            4          66.7%
+
+Of 48 pairs, both won in 23. Only adaptive won in 12 and only plain won
+in 9. Neither won in 4. The selector changed 218 decisions. Against the
+frequent-error profiles, seeds 16 through 31, both won 16 of 16 starts
+with 32 changed choices. See benchmark-v3-frequent.json.
+
+Earlier pilots used the same seeds for both experimental selectors.
+Profile-2 allowed a five-centipawn gap, subject to the evidence threshold
+and a penalty of 0.02 per centipawn. It changed 108 decisions on seeds
+0 through 23. See benchmark-v2.json.
+
+                 Wins   Draws   Losses   Unfinished   Wins / starts
+Adaptive           11       9        3            1          45.8%
+Plain              15       6        0            3          62.5%
+
+Both won all 16 frequent-error games on seeds 0 through 15 with 38
+changed decisions. See benchmark-v2-frequent.json.
+
+Original pilot, profile-1, ten-centipawn margin. Occasional errors,
+24 pairs, seeds 0 through 23. See benchmark.json for all 48 sequences.
 
                  Wins   Draws   Losses   Unfinished   Wins / starts
 Adaptive           13       8        2            1          54.2%
@@ -96,22 +149,28 @@ elsewhere. See benchmark-frequent.json for all 32 move sequences.
 Adaptive           16       0        0            0         100.0%
 Plain              16       0        0            0         100.0%
 
-The selector changed 113 choices in the occasional-error run and 46 in
-the frequent-error run. The harder pilot had two fewer adaptive wins.
-This sample cannot establish any advantage. It compares move selection
-at equal budgets, with synthetic priors and no clocks. It does not measure
-long-term learning against humans or compare full-time game settings.
+Profile-1 changed 113 choices in the occasional-error run and 46 in
+the frequent-error run. The pilots compare selectors at equal budgets
+with synthetic priors and no clocks. The current experiment used new
+seeds, so its win rate cannot be compared directly with the old pilots.
+The samples are small. They do not measure long-term learning against
+humans or compare full-time game settings.
 
-Reproduce from the root after setup. Each command replaces its own JSON.
+Reproduce from the root after setup. Run each command on one line.
+The benchmark replaces the matching versioned JSON. To reproduce the
+original pilot replace profile-2 with profile-1 in the last two commands.
+Those write benchmark-v1 files and preserve the original pilot files.
 
-.venv\Scripts\python -m engine.benchmark --pairs 24 --nodes 6000 --cap 240
-.venv\Scripts\python -m engine.benchmark --pairs 16 --nodes 6000 --cap 240 --frequent
+.venv\Scripts\python -m engine.benchmark --pairs 48 --start 24 --nodes 6000 --cap 240
+.venv\Scripts\python -m engine.benchmark --pairs 16 --start 16 --nodes 6000 --cap 240 --frequent
+.venv\Scripts\python -m engine.benchmark --model profile-2 --pairs 24 --nodes 6000 --cap 240
+.venv\Scripts\python -m engine.benchmark --model profile-2 --pairs 16 --nodes 6000 --cap 240 --frequent
 
 Verification
 
 Windows x64, Python 3.12.10, Node 24.24.0 and npm 11.6.2.
-SQLite 3.49.1 with Alembic migration applied, 41 passed.
-PostgreSQL 19.0 with isolated Alembic schemas, 41 passed.
+SQLite 3.49.1 with Alembic migrations applied, 54 passed.
+PostgreSQL 19.0 with isolated Alembic schemas, 54 passed.
 Each test run emitted one Starlette deprecation warning about the HTTPX
 test transport. No tests were skipped. Ruff passed. TypeScript checking
 and the Vite production build passed.
@@ -124,6 +183,16 @@ reconnection, restart, authentication, ownership, profile updates and
 reset, an actual engine termination and restart, and process reuse.
 Browser checks included a local test account, e4 by click, Nf3 by drag,
 Stockfish replies, refresh, resignation, review and profile statistics.
+New regression coverage includes guest conversion and token revocation,
+cross-account exercise isolation, both colors, annotated PGN round trips,
+legacy backfill, withholding live hints and replaying all 288 published
+game records to verify legality, pairing and outcomes. New browser checks
+included guest play, a missed mate, solution reveal, hints, wrong and
+correct moves, returning to review, theme switching and history filters.
+The Windows launcher rebuilt the updated UI offline and skipped a second
+build on restart. After upgrading a local SQLite database, all original
+account, game, move, profile, audit and engine log rows matched its backup.
+The SQLite integrity and foreign key checks passed.
 
 Direct software versions and license notices
 
@@ -163,7 +232,13 @@ https://github.com/niklasf/python-chess#license
 Limitations
 
 - No guaranteed result or calibrated human win probability. Limited search,
-  MultiPV, hardware and time may change the ranking, even within the margin.
+  MultiPV, hardware and time may change the ranking, even for score ties.
+- Practice recognizes the saved first choice only. Another move can be
+  equally good. Review lines and tags are estimates from a short search.
+  Older reviews keep their original grades when new lines are generated.
+- Guest access ends on logout, loss of the cookie or seven-day expiry.
+  Unsaved guest records remain in the local database. Saving a guest
+  creates a new login and cannot merge into an existing login.
 - Tactical tags are geometric proxies. The model can mistake correlations
   for weaknesses. Openings use sequences, so transpositions can split data.
   The confidence measure tracks volume alone. A fixed opponent makes

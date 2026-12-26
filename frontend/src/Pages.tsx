@@ -1,21 +1,37 @@
 import { useEffect, useState } from "react";
-import { ArrowRight, X } from "lucide-react";
+import { ArrowRight, Crosshair, X } from "lucide-react";
 import { Profile, Summary, api, outcome, timeName } from "./types";
 
 export function Account({
   close,
   done,
   register,
+  saving,
+  guest,
 }: {
   close: () => void;
   done: () => Promise<void>;
   register: boolean;
+  saving: boolean;
+  guest?: () => Promise<void>;
 }) {
   const [create, set] = useState(register),
     [error, err] = useState(""),
     [busy, setBusy] = useState(false);
+  useEffect(() => {
+    function escape(e: KeyboardEvent) {
+      if (e.key === "Escape" && !busy) close();
+    }
+    window.addEventListener("keydown", escape);
+    return () => window.removeEventListener("keydown", escape);
+  }, [busy, close]);
   return (
-    <div className="modal">
+    <div
+      className="modal"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="account-title"
+    >
       <form
         className="card"
         onSubmit={async (e) => {
@@ -23,7 +39,10 @@ export function Account({
           const data = Object.fromEntries(new FormData(e.currentTarget));
           setBusy(true);
           try {
-            await api(create ? "register" : "login", data);
+            await api(
+              saving ? "save-guest" : create ? "register" : "login",
+              data,
+            );
             await done();
           } catch (e) {
             err((e as Error).message);
@@ -33,17 +52,28 @@ export function Account({
         }}
       >
         <div className="row">
-          <h2>{create ? "Create account" : "Sign in"}</h2>
+          <h2 id="account-title">
+            {saving
+              ? "Save guest games"
+              : create
+                ? "Create account"
+                : "Sign in"}
+          </h2>
           <button
             className="plain"
             type="button"
             aria-label="Close"
+            disabled={busy}
             onClick={close}
           >
             <X />
           </button>
         </div>
-        <p>Save your games and learning profile on this computer.</p>
+        <p>
+          {saving
+            ? "Choose a username and password to keep your games and learning profile."
+            : "Save your games and learning profile on this computer."}
+        </p>
         <label>
           Username
           <input
@@ -69,20 +99,47 @@ export function Account({
         </label>
         {error && <strong className="error">{error}</strong>}
         <button className="primary" disabled={busy}>
-          {create ? "Create account" : "Sign in"}
+          {saving ? "Save account" : create ? "Create account" : "Sign in"}
         </button>
-        <button
-          type="button"
-          className="plain"
-          onClick={() => {
-            set(!create);
-            err("");
-          }}
-        >
-          {create
-            ? "Already registered? Sign in"
-            : "New here? Create an account"}
-        </button>
+        {!saving && (
+          <button
+            type="button"
+            disabled={busy}
+            className="plain"
+            onClick={() => {
+              set(!create);
+              err("");
+            }}
+          >
+            {create
+              ? "Already registered? Sign in"
+              : "New here? Create an account"}
+          </button>
+        )}
+        {guest && (
+          <div className="guestChoice">
+            <button
+              type="button"
+              disabled={busy}
+              onClick={async () => {
+                setBusy(true);
+                try {
+                  await guest();
+                } catch (e) {
+                  err((e as Error).message);
+                } finally {
+                  setBusy(false);
+                }
+              }}
+            >
+              Continue as guest
+            </button>
+            <small>
+              Save your guest profile before signing out or the 7-day session
+              expires.
+            </small>
+          </div>
+        )}
       </form>
     </div>
   );
@@ -93,13 +150,27 @@ export function History({
   add,
   error,
 }: {
-  open: (id: number) => void;
+  open: (id: number, train?: boolean) => void;
   add: (() => void) | null;
   error: (s: string) => void;
 }) {
   const [games, list] = useState<Summary[]>([]);
+  const [filter, select] = useState("All");
+  const [color, side] = useState("both");
+  const [limit, show] = useState(20);
+  const filters = ["All", "In progress", "Wins", "Draws", "Losses", "Practice"];
+  const matches = games.filter((g) => {
+    if (color !== "both" && g.color !== color) return false;
+    if (filter === "All") return true;
+    if (filter === "Practice") return !!g.practice;
+    const label = outcome(g);
+    if (filter === "Wins") return label === "You won";
+    if (filter === "Draws") return label === "Draw";
+    if (filter === "Losses") return label === "Stockfish won";
+    return label === "In progress";
+  });
   useEffect(() => {
-    api<Summary[]>("games")
+    api<Summary[]>("games?practice=true")
       .then(list)
       .catch((e) => error(e.message));
   }, []);
@@ -109,21 +180,75 @@ export function History({
         <h1>Games</h1>
         {add && <button onClick={add}>New game</button>}
       </div>
-      {!games.length && <p>No games yet.</p>}
-      {games.map((g) => (
-        <button className="history" key={g.id} onClick={() => open(g.id)}>
-          <span>
-            <b>{outcome(g)}</b>
-            <small>{new Date(g.started * 1000).toLocaleString()}</small>
-          </span>
-          <span>
-            {g.color}
-            <small>{timeName(g.base, g.inc)}</small>
-          </span>
-          <span>{g.reason || "Resume"}</span>
-          <ArrowRight size={18} />
-        </button>
+      {games.length > 0 && (
+        <div className="historyFilter">
+          <select
+            aria-label="Filter games"
+            value={filter}
+            onChange={(e) => {
+              select(e.target.value);
+              show(20);
+            }}
+          >
+            {filters.map((f) => (
+              <option key={f} value={f}>
+                {f === "All" ? "All games" : f}
+              </option>
+            ))}
+          </select>
+          <select
+            aria-label="Your color"
+            value={color}
+            onChange={(e) => {
+              side(e.target.value);
+              show(20);
+            }}
+          >
+            <option value="both">Both colors</option>
+            <option value="white">White</option>
+            <option value="black">Black</option>
+          </select>
+          <small aria-live="polite">
+            {matches.length} {matches.length === 1 ? "game" : "games"}
+          </small>
+        </div>
+      )}
+      {!games.length ? (
+        <p>No games yet.</p>
+      ) : (
+        !matches.length && (
+          <p>
+            {filter === "Practice"
+              ? "No exercises here yet. Practice becomes available after review finds a missed move."
+              : "No games match these filters."}
+          </p>
+        )
+      )}
+      {matches.slice(0, limit).map((g) => (
+        <div key={g.id} className="historyRow">
+          <button className="history" onClick={() => open(g.id)}>
+            <span>
+              <b>{outcome(g)}</b>
+              <small>{new Date(g.started * 1000).toLocaleString()}</small>
+            </span>
+            <span>
+              {g.color}
+              <small>{timeName(g.base, g.inc)}</small>
+            </span>
+            <span>{g.result === "*" ? "Resume" : g.reason}</span>
+            <ArrowRight size={18} />
+          </button>
+          {!!g.practice && (
+            <button className="practiceBtn" onClick={() => open(g.id, true)}>
+              <Crosshair size={15} />
+              Practice ({g.practice})
+            </button>
+          )}
+        </div>
       ))}
+      {matches.length > limit && (
+        <button onClick={() => show(limit + 20)}>Show more games</button>
+      )}
     </section>
   );
 }
@@ -295,28 +420,29 @@ export function About() {
         are estimates. They can be wrong.
       </p>
       <p>
-        Within 10 centipawns of the top move, your error rates can break a close
-        tie. For example, if you often miss tactics in complex positions when
-        low on time, the engine can favor a move that gives you more choices. It
-        keeps forced mates and protects positive scores. Search scores are
-        estimates, so even close alternatives have risk.
+        New games only use your history to break exact ties in Stockfish’s
+        reported scores. A pattern needs six observations and two errors, or
+        three games for an opening or structure. The engine compares this with
+        your overall record and keeps the first line in forced mates. Equal
+        search scores can still lead to different results.
       </p>
       <h3>How games are scored</h3>
       <p>
-        Analysis compares the evaluation before and after each move. Losing 75
-        centipawns is a mistake, 150 a blunder. Dropping from at least +2.50 to
-        under +0.75 is labeled a missed win. Accuracy averages an exponential
-        score based on evaluation loss. The rating is a local Elo-like estimate
-        against one fixed opponent. Confidence reflects the number of games, not
-        rating precision.
+        Playing the review engine’s first choice earns “Best”. Other moves are
+        scored by the change in evaluation. Losing 75 centipawns is a mistake,
+        150 a blunder. Dropping from at least +2.50 to under +0.75 is labeled a
+        missed win. Accuracy averages an exponential score based on evaluation
+        loss. The rating is a local Elo-like estimate against one fixed
+        opponent. Confidence reflects the number of games, not rating precision.
       </p>
       <h3>Does adaptation win more?</h3>
       <p>
-        No advantage was demonstrated. Against 24 simulated players with
-        occasional errors, adaptive play had 13 wins, 8 draws, 2 losses and 1
-        unfinished game. Plain Stockfish had 15 wins, 6 draws, no losses and 3
-        unfinished games. Both won all 16 games against more error-prone
-        simulations. These short searches do not predict your results.
+        Across 48 new paired simulations, the exact-tie version had 35 wins, 10
+        draws, no losses and 3 unfinished games. Plain Stockfish had 32 wins, 10
+        draws, 2 losses and 4 unfinished games. Both won all 16 games in a
+        separate set against more error-prone opponents. Earlier versions with
+        wider margins won fewer games than plain Stockfish. These small
+        simulated samples cannot establish an advantage against humans.
       </p>
       <p>
         Your games stay on this computer. Every result counts, including your

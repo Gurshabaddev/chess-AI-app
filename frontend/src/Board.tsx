@@ -101,6 +101,8 @@ type Props = {
   bottom: Color;
   legal: string[];
   last?: string;
+  hint?: string;
+  queued?: string;
   check?: string | null;
   send: (move: string) => void;
   preview: () => void;
@@ -110,6 +112,8 @@ export function Board({
   bottom,
   legal,
   last,
+  hint,
+  queued,
   check,
   send,
   preview,
@@ -161,6 +165,10 @@ export function Board({
           (rank + i) % 2 ? "dark" : "light",
           last?.slice(0, 2) === s || last?.slice(2, 4) === s ? "last" : "",
           check === s ? "check" : "",
+          hint === s ? "hint" : "",
+          queued?.slice(0, 2) === s || queued?.slice(2, 4) === s
+            ? "queued"
+            : "",
           from === s ? "selected" : "",
           target ? (p ? "capture" : "target") : "",
         ].join(" ");

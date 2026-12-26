@@ -20,19 +20,30 @@ def evaluate(engine, g):
     board = chess.Board(g.initial)
     limit = chess.engine.Limit(time=float(os.getenv("REVIEW_SECONDS", ".12")))
 
-    def cp():
+    def analyse():
         outcome = board.outcome()
         if outcome:
             return (
                 0 if outcome.winner is None else (10000 if outcome.winner else -10000)
-            )
-        return engine.analyse(board, limit)["score"].white().score(mate_score=10000)
+            ), None
+        info = engine.analyse(board, limit)
+        line = info["pv"][:5]
+        suggestion = dict(
+            best=board.san(line[0]),
+            line=board.variation_san(line),
+            pv=[m.uci() for m in line],
+            depth=info.get("depth"),
+        )
+        return info["score"].white().score(mate_score=10000), suggestion
 
-    scores = [cp()]
+    scores, suggestions = [], []
     for m in g.moves:
+        cp, suggestion = analyse()
+        scores.append(cp)
+        suggestions.append(suggestion)
         board.push_uci(m.uci)
-        scores.append(cp())
-    return scores
+    scores.append(analyse()[0])
+    return scores, suggestions
 
 
 def decide(engine, g):
@@ -66,7 +77,7 @@ def decide(engine, g):
             )[0]
     live = learn(g.snapshot, g)
     pressure = g.base > 0 and getattr(g, g.color) < min(30, g.base * 0.15)
-    pick = choose(board, lines, live, pressure, uci.book_moves(board))
+    pick = choose(board, lines, live, pressure, uci.book_moves(board), model=g.model)
     return dict(
         pick=pick,
         lines=lines,
@@ -93,17 +104,40 @@ def apply_decision(db, g, result, now):
         if g.moves:
             g.moves[-1].loss = result["loss"]
         pick = result["pick"]
+        decision = None
+        if pick.get("reason"):
+            decision = dict(
+                signal=pick["reason"],
+                gap=pick["gap"],
+                top=board.san(chess.Move.from_uci(result["lines"][0]["uci"])),
+            )
         game.play(db, g, board, pick["uci"], now)
+        if decision:
+            g.moves[-1].insight = {"decision": decision}
         g.moves[-1].cp = pick["score"] * (-1 if board.turn else 1)
 
 
-def complete_review(db, g, scores):
-    g.initial_cp = scores[0]
+def complete_review(db, g, scores, suggestions=None):
+    # Backfill suggestions on a legacy review without scoring or learning twice.
+    backfill = g.initial_cp is not None
+    if not backfill:
+        g.initial_cp = scores[0]
     for index, m in enumerate(g.moves):
+        tip = suggestions[index] if suggestions else None
+        if tip:
+            m.insight = {**(m.insight or {}), **tip}
+        if backfill:
+            continue
         m.cp = scores[index + 1]
-        m.loss, m.label = classify(scores[index], m.cp, " b " in m.fen)
+        # Adjacent short searches can disagree even when the PV was played.
+        if tip and tip["pv"][0] == m.uci:
+            m.loss, m.label = 0, "Best"
+        else:
+            m.loss, m.label = classify(scores[index], m.cp, " b " in m.fen)
     g.review = "complete"
     g.revision += 1
+    if backfill:
+        return
     reset = db.scalar(
         select(Event)
         .filter_by(user_id=g.user_id, action="reset")
@@ -139,7 +173,7 @@ def job(database, gid, engines=None):
             if g.revision != revision:
                 return
             if review:
-                complete_review(db, g, result)
+                complete_review(db, g, *result)
             else:
                 apply_decision(db, g, result, time.time())
             details = {} if review else result

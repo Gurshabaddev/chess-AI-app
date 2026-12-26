@@ -2,7 +2,9 @@
 setlocal
 cd /d "%~dp0"
 if not exist ".venv\ready" goto setup
-if exist "frontend\dist\index.html" goto run
+".venv\Scripts\python.exe" setup_app.py --refresh
+if errorlevel 1 exit /b 1
+goto run
 :setup
 py -3.12 setup_app.py
 if errorlevel 1 exit /b 1

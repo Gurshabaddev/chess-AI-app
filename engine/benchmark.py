@@ -8,13 +8,13 @@ import chess
 import chess.engine
 
 from engine import uci
-from engine.profile import choose, contexts, empty
+from engine.profile import MODEL, choose, contexts, empty
 
 
-def run(engine, pairs, nodes, cap, frequent):
+def run(engine, pairs, nodes, cap, frequent, start, model):
     trials = []
     limit = chess.engine.Limit(nodes=nodes)
-    for seed in range(pairs):
+    for seed in range(start, start + pairs):
         style = ("complex", "fork", "back rank", "hanging piece")[seed % 4]
         profile = empty()
         profile["contexts"][style] = dict(n=30, errors=22)
@@ -39,7 +39,7 @@ def run(engine, pairs, nodes, cap, frequent):
                     if rng.random() < probability:
                         pick = lines[-1]
                 elif adaptive:
-                    pick = choose(board, lines, profile)
+                    pick = choose(board, lines, profile, model=model)
                     changed += int(pick["uci"] != lines[0]["uci"])
                 board.push_uci(pick["uci"])
             result = board.result(claim_draw=True)
@@ -73,14 +73,17 @@ if __name__ == "__main__":
     p.add_argument("--nodes", type=int, default=3000)
     p.add_argument("--cap", type=int, default=200)
     p.add_argument("--frequent", action="store_true")
+    p.add_argument("--start", type=int, default=0)
+    p.add_argument("--model", choices=("profile-1", "profile-2", MODEL), default=MODEL)
     args = p.parse_args()
     with uci.process(
         {"Threads": 1, "Hash": 32, "Skill Level": 20, "UCI_LimitStrength": False}
     ) as engine:
         results = dict(
-            engine=engine.id["name"], **vars(args), trials=run(engine, **vars(args))
+            engine=engine.id["name"],
+            **vars(args),
+            trials=run(engine, **vars(args)),
         )
-    with open(
-        "docs/benchmark-frequent.json" if args.frequent else "docs/benchmark.json", "w"
-    ) as f:
+    suffix = "-frequent" if args.frequent else ""
+    with open(f"docs/benchmark-v{args.model[-1]}{suffix}.json", "w") as f:
         json.dump(results, f, indent=2)

@@ -630,7 +630,7 @@ input:not([type="checkbox"]) {
 .actions {
   margin-bottom: 8px;
 }
-.graph svg {
+.graph > svg {
   cursor: pointer;
   margin-top: 10px;
   border-radius: 5px;
@@ -639,9 +639,6 @@ input:not([type="checkbox"]) {
 }
 .graph small {
   font-size: 11px;
-}
-.graph + .moveHead + .moves {
-  height: 150px;
 }
 .page {
   max-width: 820px;
@@ -757,9 +754,6 @@ th:first-child {
   }
   .moves {
     height: 190px;
-  }
-  .graph + .moveHead + .moves {
-    height: 118px;
   }
   :root {
     --board: clamp(428px, min(100dvh - 205px, 55vw), 600px);

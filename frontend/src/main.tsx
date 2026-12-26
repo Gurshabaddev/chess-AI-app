@@ -11,13 +11,27 @@ import {
   Copy,
   LogOut,
   LogIn,
+  Moon,
+  Sun,
+  Bookmark,
 } from "lucide-react";
 import { Board, Player } from "./Board";
 import { Piece } from "./Piece";
-import { Config, Game, START, Summary, api, other } from "./types";
+import {
+  Config,
+  Game,
+  START,
+  Summary,
+  api,
+  other,
+  Exercise,
+  practiceMoves,
+} from "./types";
+import { Drill, PracticePanel } from "./Review";
 import { Account, Learning, History, About } from "./Pages";
 import { Live, NewGame } from "./Panels";
 import "./style.css";
+import "./improvements.css";
 
 let audio: AudioContext | undefined;
 function ping() {
@@ -42,11 +56,16 @@ const nav = [
   ["How it works", CircleHelp],
 ] as const;
 type Page = (typeof nav)[number][0];
-type Me = { name: string; limit: number };
+type Me = { name: string; limit: number; guest: boolean };
 function App() {
   const [me, user] = useState<Me>(),
     [page, show] = useState<Page>("Play"),
-    [auth, ask] = useState<"begin" | "login" | Page>();
+    [auth, ask] = useState<"begin" | "login" | "save" | Page>();
+  const [dark, theme] = useState(localStorage.theme === "dark");
+  useEffect(() => {
+    document.documentElement.dataset.theme = dark ? "dark" : "light";
+    localStorage.theme = dark ? "dark" : "light";
+  }, [dark]);
   const [g, set] = useState<Game>(),
     [cfg, change] = useState<Config>({
       color: "white",
@@ -63,13 +82,45 @@ function App() {
     [connected, online] = useState(false),
     [active, count] = useState(0);
   const ws = useRef<WebSocket | null>(null);
+  const [drill, update] = useState<Drill>();
+  const request = useRef(0);
+  const frame = drill?.frames[drill.index];
+  const solving = drill && (drill.result === "" || drill.result === "wrong");
+  const arena = useRef<HTMLDivElement>(null);
+  function endDrill() {
+    request.current++;
+    update(undefined);
+  }
+  async function practice(number: number, game = g) {
+    if (!game) return;
+    const pending = ++request.current;
+    try {
+      const exercise = await api<Exercise>(
+        "games/" + game.id + "/practice/" + number,
+      );
+      if (request.current !== pending) return;
+      go(number);
+      update({ ...exercise, index: 0, hint: false, result: "" });
+      if (window.innerWidth <= 850)
+        arena.current?.scrollIntoView({ block: "start" });
+    } catch (e) {
+      notify((e as Error).message);
+    }
+  }
+  function answer(uci: string) {
+    if (!drill || !solving) return;
+    if (uci === drill.frames[1].uci) {
+      update({ ...drill, result: "solved", index: 1 });
+      if (sound) ping();
+    } else update({ ...drill, result: "wrong" });
+  }
   const last = useRef("");
   const n = g?.moves.length ?? 0,
     ply = Math.min(cursor ?? n, n),
-    moves = g?.moves.slice(0, ply) ?? [],
+    moves = g?.moves.slice(0, drill ? drill.number - 1 : ply) ?? [],
     m = moves.at(-1);
   const playing = g?.result === "*",
-    fen = m?.fen || g?.initial || START,
+    fen = frame?.fen || m?.fen || g?.initial || START,
     human = g?.color || (cfg.color === "black" ? "black" : "white");
   const bottom = flip ? other(human) : human;
   const gameId = g?.id;
@@ -110,6 +161,7 @@ function App() {
     else notify("Pre-move canceled.");
   }, [queued, g?.revision, connected, page, ply, playing]);
   function present(data?: Game) {
+    endDrill();
     queue(undefined);
     set(data);
     go(undefined);
@@ -117,9 +169,14 @@ function App() {
     rotate(false);
     notify("");
   }
-  async function open(id: number) {
+  async function open(id: number, train = false) {
     try {
-      present(await api<Game>("games/" + id));
+      const game = await api<Game>("games/" + id);
+      present(game);
+      if (train) {
+        const first = practiceMoves(game)[0];
+        if (first) await practice(first, game);
+      }
     } catch (e) {
       notify((e as Error).message);
     }
@@ -147,6 +204,10 @@ function App() {
     const info = await api<Me>("me");
     user(info);
     ask(undefined);
+    if (next === "save") {
+      notify("Account saved. Your games and profile are linked.");
+      return;
+    }
     const games = await api<Summary[]>("games"),
       running = games.filter((g) => g.result === "*");
     count(running.length);
@@ -221,7 +282,7 @@ function App() {
       ws.current = null;
       online(false);
     };
-  }, [gameId, playing, g?.review]);
+  }, [gameId, playing, g?.review, me?.guest]);
   useEffect(() => {
     if (g && !playing)
       api<Summary[]>("games")
@@ -234,6 +295,7 @@ function App() {
     last.current = id;
   }, [gameId, n]);
   function navigate(p: Page) {
+    if (p !== "Play") endDrill();
     if ((p === "Profile" || p === "Games") && !me) {
       ask(p);
       return;
@@ -257,8 +319,23 @@ function App() {
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
       if (auth || page !== "Play" || !g) return;
+      if (drill) {
+        if (e.key === "Escape") endDrill();
+        if (!solving && e.key === "ArrowLeft")
+          update({ ...drill, index: Math.max(0, drill.index - 1) });
+        if (!solving && e.key === "ArrowRight")
+          update({
+            ...drill,
+            index: Math.min(drill.frames.length - 1, drill.index + 1),
+          });
+        return;
+      }
       if (e.key === "ArrowLeft") jump(Math.max(0, ply - 1));
       if (e.key === "ArrowRight") jump(Math.min(n, ply + 1));
+      if (e.key === "Home" || e.key === "End") {
+        e.preventDefault();
+        jump(e.key === "Home" ? 0 : n);
+      }
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -276,12 +353,25 @@ function App() {
       <Player
         side={side}
         human={human}
-        time={time}
+        time={drill ? null : time}
         active={playing && ply === n && g.turn === side && !g.error}
         name={me?.name || ""}
         fen={fen}
         initial={g?.initial || START}
-        moves={moves}
+        moves={
+          drill
+            ? [
+                ...moves,
+                ...drill.frames.slice(1, drill.index + 1).map((f) => ({
+                  fen: f.fen,
+                  san: f.san!,
+                  uci: f.uci!,
+                  white: 0,
+                  black: 0,
+                })),
+              ]
+            : moves
+        }
       />
     );
   }
@@ -320,25 +410,48 @@ function App() {
               </button>
             ))}
           </nav>
-          {me ? (
+          <div className="accountTools">
             <button
-              className="account"
-              title="Sign out"
-              aria-label="Sign out"
-              onClick={async () => {
-                await api("logout", {});
-                location.reload();
-              }}
+              className="theme"
+              aria-label={dark ? "Light mode" : "Dark mode"}
+              title={dark ? "Light mode" : "Dark mode"}
+              onClick={() => theme(!dark)}
             >
-              <span>{me.name}</span>
-              <LogOut size={16} />
+              {dark ? <Sun size={19} /> : <Moon size={18} />}
             </button>
-          ) : (
-            <button className="account" onClick={() => ask("login")}>
-              <LogIn size={17} />
-              Sign in
-            </button>
-          )}
+            {me?.guest && (
+              <button className="saveGuest" onClick={() => ask("save")}>
+                <Bookmark size={15} />
+                Save account
+              </button>
+            )}
+            {me ? (
+              <button
+                className="account"
+                title="Sign out"
+                aria-label="Sign out"
+                onClick={async () => {
+                  if (
+                    me.guest &&
+                    !window.confirm(
+                      "Sign out and lose access to your guest games? Choose Cancel, then Save account to keep them.",
+                    )
+                  )
+                    return;
+                  await api("logout", {});
+                  location.reload();
+                }}
+              >
+                {!me.guest && <span>{me.name}</span>}
+                <LogOut size={16} />
+              </button>
+            ) : (
+              <button className="account" onClick={() => ask("login")}>
+                <LogIn size={17} />
+                Sign in
+              </button>
+            )}
+          </div>
         </div>
       </header>
       {message && (
@@ -348,20 +461,40 @@ function App() {
       )}
       {page === "Play" ? (
         <main>
-          <div className="arena">
+          <div className="arena" ref={arena}>
             {player(other(bottom))}
             <Board
               fen={fen}
               bottom={bottom}
-              legal={preview ? g.premoves : ply === n ? g?.legal || [] : []}
-              last={m?.uci}
-              check={ply === n ? g?.check : null}
+              key={drill ? "practice" + drill.number : "game" + gameId}
+              legal={
+                drill
+                  ? solving
+                    ? drill.legal
+                    : []
+                  : preview
+                    ? g.premoves
+                    : ply === n
+                      ? g?.legal || []
+                      : []
+              }
+              last={drill ? frame?.uci : m?.uci}
+              hint={
+                solving && drill?.hint
+                  ? drill.frames[1].uci?.slice(0, 2)
+                  : undefined
+              }
+              queued={queued?.uci}
+              check={frame ? frame.check : ply === n ? g?.check : null}
               send={(uci) =>
-                preview
-                  ? queue({ uci, revision: g.revision, count: n })
-                  : act("move", uci)
+                drill
+                  ? answer(uci)
+                  : preview
+                    ? queue({ uci, revision: g.revision, count: n })
+                    : act("move", uci)
               }
               preview={() => {
+                if (drill) return;
                 if (!g) notify("Choose your settings and start a game first.");
                 else if (ply !== n)
                   notify("Return to the latest move to play.");
@@ -370,8 +503,17 @@ function App() {
             {player(bottom)}
           </div>
           <aside>
-            {g ? (
+            {drill && g ? (
+              <PracticePanel
+                drill={drill}
+                g={g}
+                update={update}
+                practice={practice}
+                exit={endDrill}
+              />
+            ) : g ? (
               <Live
+                practice={practice}
                 key={g.id}
                 g={g}
                 connected={connected}
@@ -442,13 +584,22 @@ function App() {
           add={active < (me?.limit || 1) ? again : null}
         />
       ) : (
-        <Learning error={notify} />
+        <Learning key={g?.review} error={notify} />
       )}
       {auth && (
         <Account
           close={() => ask(undefined)}
           done={() => load(auth)}
-          register={auth === "begin"}
+          register={auth === "begin" || auth === "save"}
+          saving={auth === "save"}
+          guest={
+            auth === "begin"
+              ? async () => {
+                  await api("guest", {});
+                  await load("begin");
+                }
+              : undefined
+          }
         />
       )}
     </div>

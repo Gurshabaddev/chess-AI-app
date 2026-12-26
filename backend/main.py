@@ -22,11 +22,12 @@ from fastapi import (
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy import delete, select
+from sqlalchemy.orm import defer
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from backend import game
-from backend.db import ROOT, Database, Game, Profile, Token, User
+from backend.db import ROOT, Database, Game, Ply, Profile, Token, User
 from backend.worker import Worker
 from engine.profile import MODEL, empty
 
@@ -50,7 +51,7 @@ class Settings(BaseModel):
 
 class Command(BaseModel):
     revision: int = Field(ge=0)
-    action: Literal["move", "resign", "takeback", "offer", "claim", "retry"]
+    action: Literal["move", "resign", "takeback", "offer", "claim", "retry", "tips"]
     uci: str = Field("", max_length=5)
 
 
@@ -115,15 +116,24 @@ def create_app(database=None, background=True):
         result.headers["X-Frame-Options"] = "DENY"
         return result
 
-    def auth(db, raw):
+    def session_owner(db, raw):
         token = db.get(Token, digest(raw or ""))
-        if not token or token.expires <= time.time():
+        return token.user_id if token and token.expires > time.time() else None
+
+    def auth(db, raw):
+        uid = session_owner(db, raw)
+        if uid is None:
             game.reject("Sign in to continue.", 401)
-        return token.user_id
+        return uid
 
     def current(request: Request):
         with database.session() as db:
             return auth(db, request.cookies.get(COOKIE))
+
+    def identity(user):
+        # The tilde is deliberately outside the registered username alphabet.
+        guest = user.name.startswith("~")
+        return {"name": "Guest" if guest else user.name, "guest": guest}
 
     def issue(db, user, response):
         now = time.time()
@@ -139,7 +149,41 @@ def create_app(database=None, background=True):
             secure=os.getenv("SECURE_COOKIE") == "1",
         )
         game.event(db, user.id, "login")
-        return {"name": user.name}
+        return identity(user)
+
+    @app.post("/api/guest", status_code=201)
+    def guest(request: Request, response: Response):
+        limit.check(("auth", request.client.host), 20)
+        with database.session() as db:
+            if session_owner(db, request.cookies.get(COOKIE)):
+                game.reject("Already signed in. Refresh this page.")
+            # A guest can only authenticate through the issued session.
+            user = User(name="~" + secrets.token_hex(14), password="!")
+            db.add(user)
+            db.flush()
+            db.add(Profile(user_id=user.id, data=empty()))
+            return issue(db, user, response)
+
+    @app.post("/api/save-guest")
+    def save_guest(
+        data: Credentials, request: Request, response: Response, uid=Depends(current)
+    ):
+        limit.check(("auth", request.client.host), 20)
+        hashed = hasher.hash(data.password)
+        with database.session() as db:
+            user = db.get(User, uid)
+            if (
+                auth(db, request.cookies.get(COOKIE)) != uid
+                or not identity(user)["guest"]
+            ):
+                game.reject("A guest session is required.")
+            if db.scalar(select(User).filter_by(name=data.name.lower())):
+                game.reject("That username is taken.")
+            user.name = data.name.lower()
+            user.password = hashed
+            db.execute(delete(Token).filter_by(user_id=uid))
+            game.event(db, uid, "save_guest")
+            return issue(db, user, response)
 
     @app.post("/api/register", status_code=201)
     def register(data: Credentials, request: Request, response: Response):
@@ -180,7 +224,7 @@ def create_app(database=None, background=True):
     def me(uid=Depends(current)):
         with database.session() as db:
             return {
-                "name": db.get(User, uid).name,
+                **identity(db.get(User, uid)),
                 "limit": int(os.getenv("ACTIVE_LIMIT", "1")),
             }
 
@@ -203,14 +247,38 @@ def create_app(database=None, background=True):
             return {"version": p.version}
 
     @app.get("/api/games")
-    def games(uid=Depends(current)):
+    def games(practice: bool = False, uid=Depends(current)):
         with database.session() as db:
-            return [
+            summaries = [
                 game.summary(g)
                 for g in db.scalars(
-                    select(Game).filter_by(user_id=uid).order_by(Game.id.desc())
+                    select(Game)
+                    .options(defer(Game.snapshot))
+                    .filter_by(user_id=uid)
+                    .order_by(Game.id.desc())
                 )
             ]
+            if practice:
+                # Avoid loading full move histories on the Games page. The side
+                # to move in the resulting FEN is the opposite of the mover.
+                counts = defaultdict(int)
+                rows = (
+                    select(Ply.game_id, Ply.fen, Game.color)
+                    .join(Game)
+                    .where(
+                        Game.user_id == uid,
+                        Game.review == "complete",
+                        Game.result != "*",
+                        Ply.loss >= 35,
+                        Ply.insight["pv"][0].as_string() != Ply.uci,
+                    )
+                )
+                for gid, fen, color in db.execute(rows):
+                    if game.side(" b " in fen) == color:
+                        counts[gid] += 1
+                for summary in summaries:
+                    summary["practice"] = counts[summary["id"]]
+            return summaries
 
     @app.post("/api/games", status_code=201)
     def create(config: Settings, uid=Depends(current)):
@@ -225,16 +293,21 @@ def create_app(database=None, background=True):
             game.flag(db, g, time.time())
             return game.state(g, time.time())
 
+    @app.get("/api/games/{gid}/practice/{number}")
+    def practice(gid: int, number: int, uid=Depends(current)):
+        with database.session() as db:
+            return game.practice(game.owned(db, uid, gid), number)
+
     @app.get("/api/games/{gid}/pgn")
-    def pgn(gid: int, uid=Depends(current)):
+    def pgn(gid: int, annotated: bool = False, uid=Depends(current)):
         with database.session() as db:
             g = game.owned(db, uid, gid)
             game.flag(db, g, time.time())
             return Response(
-                game.export(g, db.get(User, uid).name),
+                game.export(g, identity(db.get(User, uid))["name"], annotated),
                 media_type="application/x-chess-pgn",
                 headers={
-                    "Content-Disposition": f'attachment; filename="real-ai-{gid}.pgn"'
+                    "Content-Disposition": f'attachment; filename="real-ai-{gid}{"-review" if annotated else ""}.pgn"'
                 },
             )
 

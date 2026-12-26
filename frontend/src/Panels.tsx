@@ -20,6 +20,7 @@ import {
 } from "lucide-react";
 import { Config, Game, outcome, timeName } from "./types";
 import { Piece } from "./Piece";
+import { Review } from "./Review";
 const choices = [
   { name: "Bullet", base: 60, inc: 0, icon: Zap },
   { name: "Blitz", base: 180, inc: 2, icon: Timer },
@@ -154,37 +155,8 @@ export function NewGame({
   );
 }
 
-function Graph({ g, jump }: { g: Game; jump: (ply: number) => void }) {
-  const values = [g.initial_cp ?? 0, ...g.moves.map((m) => m.cp ?? 0)];
-  const n = values.length - 1;
-  const xy = values
-    .map((v, i) => [(i * 300) / n, 42 - 38 * Math.tanh(v / 350)].join(","))
-    .join(" ");
-  return (
-    <div className="graph">
-      <div className="row">
-        <b>Your accuracy</b>
-        <strong>{g.accuracy === null ? "—" : g.accuracy + "%"}</strong>
-      </div>
-      <svg
-        aria-label="Evaluation by move, White above center"
-        viewBox="0 0 300 84"
-        onClick={(e) => {
-          const r = e.currentTarget.getBoundingClientRect();
-          jump(Math.round(((e.clientX - r.left) / r.width) * n));
-        }}
-      >
-        <rect width="300" height="84" fill="#35443e" />
-        <polygon points={"0,84 " + xy + " 300,84"} fill="#f1f4ef" />
-        <path d="M0 42H300" stroke="#91a097" strokeDasharray="4 3" />
-        <polyline fill="none" stroke="#56b080" strokeWidth="2" points={xy} />
-      </svg>
-      <small>Above center favors White. Select a point to review.</small>
-    </div>
-  );
-}
-
 type LiveProps = {
+  practice: (n: number) => void;
   g: Game;
   ply: number;
   jump: (n: number) => void;
@@ -192,7 +164,15 @@ type LiveProps = {
   again: () => void;
   connected: boolean;
 };
-export function Live({ g, ply, jump, act, again, connected }: LiveProps) {
+export function Live({
+  g,
+  ply,
+  jump,
+  act,
+  again,
+  connected,
+  practice,
+}: LiveProps) {
   const playing = g.result === "*",
     n = g.moves.length,
     first = g.initial.split(" ");
@@ -223,12 +203,19 @@ export function Live({ g, ply, jump, act, again, connected }: LiveProps) {
               : "Your move"
             : "Stockfish is thinking…";
   return (
-    <section className="card live">
+    <section className={"card live" + (playing ? "" : " review")}>
       <div className="row">
-        <h2>{status}</h2>
-        <small>{playing ? timeName(g.base, g.inc) : g.result}</small>
+        <h2 aria-live="polite">{status}</h2>
+        <small>
+          {playing ? timeName(g.base, g.inc) : g.result + " · " + g.reason}
+        </small>
       </div>
-      {g.reason && <p className="reason">{g.reason}</p>}
+      {playing && g.reason && <p className="reason">{g.reason}</p>}
+      {playing && ply !== n && (
+        <button className="practiceBtn" onClick={() => jump(n)}>
+          Return to live game
+        </button>
+      )}
       {g.error && (
         <div className="error">
           {g.error} <button onClick={() => act("retry")}>Retry</button>
@@ -236,10 +223,22 @@ export function Live({ g, ply, jump, act, again, connected }: LiveProps) {
       )}
       {!playing && g.review === "pending" && <p>Analyzing the game…</p>}
       {!playing && g.review === "complete" && n > 0 && (
-        <Graph g={g} jump={jump} />
+        <Review
+          key={ply}
+          g={g}
+          ply={ply}
+          jump={jump}
+          practice={practice}
+          addTips={() => act("tips")}
+        />
       )}
       <div className="row moveHead">
         <b>Moves</b>
+        {g.review === "complete" && n > 0 && (
+          <a href={"/api/games/" + g.id + "/pgn?annotated=true"} download>
+            <Download size={15} /> Annotated PGN
+          </a>
+        )}
         <a href={"/api/games/" + g.id + "/pgn"} download>
           <Download size={15} /> PGN
         </a>
@@ -261,7 +260,9 @@ export function Live({ g, ply, jump, act, again, connected }: LiveProps) {
                   onClick={() => jump(index + 1)}
                 >
                   {m.san}
-                  {m.label && m.label !== "Good" && <small>{m.label}</small>}
+                  {m.label && m.label !== "Good" && m.label !== "Best" && (
+                    <small>{m.label}</small>
+                  )}
                 </button>
               ) : (
                 <span key={j} />
@@ -336,7 +337,8 @@ export function Live({ g, ply, jump, act, again, connected }: LiveProps) {
         </button>
       )}
       <small className="note">
-        Stockfish 19 · Adaptive profile v{g.profile_version}
+        Stockfish 19 · Model {g.model.replace("profile-", "")} · Profile v
+        {g.profile_version}
       </small>
     </section>
   );
